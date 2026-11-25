@@ -22,7 +22,7 @@ export type Theme = {
   action: Partial<Record<ActionKind, Color>>
 }
 
-const BACKGROUND = '#000080' // BACKGROUND
+const BACKGROUND = '#000000' // BACKGROUND
 const TEXT_PRIMARY = '#DAA520' // TEXT_PRIMARY
 const TEXT_SECONDARY = '#FFFFFF'
 

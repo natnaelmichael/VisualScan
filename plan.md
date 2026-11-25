@@ -1,218 +1,206 @@
-# VisualScan — Plan
+# VisualScan: Plan
 
-A side pane that opens next to the AI coding session and shows viewers, live, what the model is doing behind the scenes. It is built for coding streams to entertain the audience and hold their attention.
+A Claude Code side pane for coding streams that shows viewers, live, what the AI agent is doing: the model, the tokens it consumes, its current action, the project's state, and an ASCII animation.
 
-Date: 2026-11-15
-
----
-
-## 1. Goal
-
-A pane that sits beside the chat during code generation, with three features:
-
-1. **Model stat sheet:** facts about the model that is currently loaded.
-2. **Live input tokens/sec graph:** tokens the model *consumes* (input, cache-read and cache-write), not the lower output rate.
-3. **Current Action Type box:** two lines:
-   ```
-   Current Action Type:
-   <action>
-   ```
-   The action comes from the model's live state. Colour coding comes later, not in v1, but the design allows for it from the start.
-
-Later, the same state goes to a JSON file each tick so a herdr panel (or an OBS overlay) can show it.
+- Repo: https://github.com/natnaelmichael/VisualScan (public, GPL-3.0-only)
+- Install (others): `/plugin install visualscan --marketplace natnaelmichael/VisualScan`
+- Last updated: 2026-11-25
 
 ---
 
-## 2. Research summary: which platform
+## 1. Completed features
 
-The options were a Claude Code plugin, an OpenCode plugin using the Claude API, and herdr panes.
+### 1.1 Pane and widgets
+- The pane opens on `session.start`, and `/visualscan` reopens it.
+- Every element is a bordered **widget**, defined in `hooks/widgets.tsx` as `{ id, title, size, enabled, lines?, maxRows?, body }`.
+- Sizes are `half` (two side by side), `full`, and `fill` (full width, taking the rows left over).
+- The layout is set by the order of the `WIDGETS` list: Model + Tokens, then Current action + Project, then Animation.
 
-| | Claude Code mod | Herdr mod | OpenCode plugin |
-|---|---|---|---|
-| Side pane | Native pane beside the chat (`$.ui.open` + `ui.render`), with a `Raster` pixel element for graphs | Native panel in JS (no HTML or canvas; graphs built from bars) | Desktop panels are experimental (`./gui-experimental`); terminal UI docs are thin |
-| Live thinking / text / tool status | Yes: the `turn.step` stream tags every piece as `thinking`, `text`, `tool` or `input` | No: only the agent-reported states `idle`, `working`, `done`, `blocked`, `error` | Partly: `tool.execute.before/after` hooks; streaming events not documented |
-| Token usage per request | Yes: `turn.step` result `usage` (input, cache_read, cache_creation, output, model) | None | Via the `http.response` / websocket hooks |
-| Compaction | `session.compact` event | No | `compaction` hook |
-| Context fill / cost / rate limits | `$.session.usage()` (the status line's figures) | No | Partial |
+### 1.2 Model widget (half)
+- Shows:
+  - name and id
+  - effort
+  - max output
+  - price per million input and output tokens
+  - a context bar with used/total and %
+  - session cost
+  - requests and output totals
+- Specs come from `hooks/models.ts`, a hand-kept table:
+  - Fable 5.2/5.1/5
+  - Opus 5.5/5/4.8/4.7/4.6
+  - Sonnet 5.5/5/4.6
+  - Haiku 5.5/4.5
+- The table is matched by id substring.
+- After a reload, the model is restored from the last snapshot and from `$.session.model()`, so the widget is filled before the first request.
 
-**Decision:** build it as a **Claude Code mod**. It's the only option that can see the live data needed for all three features, and it runs in the terminal already used for coding.
+### 1.3 Tokens consumed / sec widget (half)
+- A 4-row live bar graph that is always drawn, with a baseline when idle.
+- Under it are `now X/s · peak Y/s` and the output tokens/sec.
+- Input consumed per request = `input + cache_read + cache_creation`.
+- That total is spread from the request's send time to its first chunk, in 1 s buckets.
+- At the first chunk, the last known context size stands in as a live estimate. It is corrected to the exact usage at the stop chunk.
 
-**Where herdr fits:** herdr-core (`hc`) gets status only from what an agent reports itself (OSC 7501) and never scrapes the screen, so it can't produce this data. Herdr mods (native panel scripts) can read files, `fetch` and run timers, though, so a later herdr panel can show the JSON file this mod writes (see section 6). Herdr is not installed on this machine yet.
+### 1.4 Current action widget (half)
+- Shows the engine's raw names only:
+  - `turn.step` (request sent, no chunk yet)
+  - `thinking`
+  - `text`
+  - the tool's raw name (`Bash`, `Edit`, `mcp__…`)
+  - `session.compact`
+- `Finished` is the only hand-written label.
+- Priority order: compaction > running tool > streaming chunk > `turn.step` > Finished.
+- Each label carries a hidden *kind*, used later for per-action colour through `theme.action`.
 
-**Marketplace check:** no existing plugin on claude.com/marketplace/plugins covers visualization, telemetry or token usage, so nothing to reuse.
+### 1.5 Project widget (half)
+- **`Tests passed: x/y (n ms)`:**
+  - GitHub CI comes first, from the check runs of `HEAD` (via `gh api`). It refreshes every 30 s, every 10 s while checks are running, and after a git push, commit or checkout.
+  - If there are no checks, it falls back to the last test command the agent ran in Bash, parsed from its output. Supported runners: bun / `claude plugin test`, jest, vitest, pytest, cargo, mocha, `go test -v`.
+- **`Languages: A(xx.xx%), …`:**
+  - The top 3 by lines of code over tracked files.
+  - Only programming and markup languages count; docs and data are left out.
+  - Refreshes every 30 s and after file edits.
 
----
-
-## 3. Features in detail
-
-### 3.1 Model stat sheet
-
-Live, from the engine:
-- Model id (from `turn.step` input `model` / result `usage.model`)
-- Effort level (`turn.step` input `effort`)
-- Context window: used / total and % full (`$.session.usage().context`)
-- Session cost so far (`$.session.usage().cost`)
-- Rate-limit windows, when on a subscription (`$.session.usage().rateLimits`)
-- Session totals: requests, input tokens, cache-read tokens, output tokens
-
-Fixed, from a small table in the mod (filled in from Anthropic's model docs, keyed by model id):
-- Display name, context window size, max output tokens, price per million input/output tokens, knowledge cutoff
-- Parameter counts are not published, so they are left out.
-
-### 3.2 Live input tokens/sec graph
-
-**Catch:** the API does not stream input tokens as it reads them. It reports one total per request, once the request is processed. So the rate is calculated:
-
-- For each request (`turn.step`), consumed = `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`.
-- Spread that total evenly from when the request was sent to its first chunk (the time spent reading the input).
-- The exact total only arrives when the response ends, so at the first chunk the graph uses the last known context size as a live estimate, then corrects it to the exact number when the response stops. The graph reacts within the time to first token instead of after the whole response.
-- Store it in 1-second buckets and show a **rolling average** (about 3–5 s) so it reads as a smooth live graph, not one spike per request.
-- Most of the volume will be cache reads. That's accurate, and the big numbers are fun on stream.
-- v1 draws it as a text sparkline (`▁▂▃▄▅▆▇█`) over the last ~60 s, plus the current value and the peak. A `Raster` (pixel) version can follow.
-- Optional second, dimmer line: output tokens/sec, for comparison.
-
-### 3.3 Current action (feedback round 3: raw names)
-
-The widget's title bar reads `Current action:`. The body shows the engine's own raw name for what's happening, pasted in as-is. Only `Finished` is hand-written.
-
-| State | Shows |
-|---|---|
-| Request sent, no chunk yet | `turn.step` |
-| Model is thinking | `thinking` (the stream's chunk kind) |
-| Model is writing its reply | `text` (the stream's chunk kind) |
-| Model is writing a tool call, or the tool is running | the tool's raw name: `Bash`, `Read`, `Edit`, `Write`, `Grep`, `WebSearch`, `WebFetch`, `Agent`, `mcp__…` |
-| Compaction | `session.compact` |
-| Turn ended | `Finished` |
-
-- No `Tool:` prefix: the raw name is the whole label.
-- While a subagent runs, its own tool calls show (`Bash`), since they're more interesting than `Agent`.
-- Each state still has an internal **kind** (`inference`, `thinking`, `responding`, `codegen`, `websearch`, `tool`, `subagent`, `compaction`, `finished`), used only to colour the label later, through `theme.action`.
-- **Priority:** `session.compact` > running tool > streaming chunk > `turn.step` > `Finished`.
-
-### 3.4 Widgets (feedback round 2)
-
-- Every element is a **widget**: a bordered box with a title bar, defined in `hooks/widgets.tsx` as `{ id, title, size, enabled, body }`.
-- All three are **half width** (`size: 'half'`) and flow left to right, wrapping: Model + Tokens on the first row, Current action on the second. `'full'` exists for later.
-- **Toggling and placement later** means editing that `WIDGETS` list (enabled flag, order, size), and eventually saving it per user and adding a command to toggle widgets.
-- **Tokens widget:** a 4-row live bar graph that always draws (a dim baseline when idle, padded on the left), with the `now` / `peak` line and the output line under it.
-- **Current action widget:** the title bar reads `Current action:`; the body is the action label.
-
-### 3.5 Theme (feedback round 3)
-
-All colours and borders come from `hooks/theme.ts`. The widget code reads only theme fields.
-
-Current theme, **royalblue and goldenrod** (was cornflowerblue):
-- Background: royalblue `#4169E1`, under the pane and inside every widget
-- Text, titles and borders: goldenrod `#DAA520`, round borders
-- Secondary text (model id, totals, output line), the empty part of the context bar and the graph baseline: white `#FFFFFF`
-- Context bar fill and graph bars: goldenrod
-- `theme.action` (per-action colour): empty for now, so the label is goldenrod; filling it in colours each kind
-
-**Model loading:** on load the mod restores the model, totals and peak from the last snapshot and asks the engine for the session's model (`$.session.model()`), so the Model widget fills in before the first request of a session or after a reload.
-
-### 3.6 Project widget (feedback round 4)
-
-A fourth half-width widget, `Project`, next to Current action, with two lines:
-
-- `Tests passed: x/y (n ms)`
-  - **GitHub CI first:** the check runs of the current commit (`HEAD`), via `gh api repos/<owner>/<repo>/commits/<sha>/check-runs`. If a check's title or summary reports test counts ("12 passed, 1 failed"), those are summed; otherwise each check counts as one (passed = `success`; skipped/neutral/cancelled aren't counted). Time = first start to last finish. Shows `(running)` while checks are in progress. Refreshes every 30 s, every 10 s while running, and right after a `git push`/`commit`/`checkout`.
-  - **Local fallback** when the commit has no checks (not pushed, no Actions, no `gh`): the last test command the agent ran in Bash (`test`, `pytest`, `jest`, `vitest`, `mocha`, …), parsed from its output: bun / `claude plugin test`, jest, vitest, pytest, cargo, mocha, `go test -v`. Time is the runner's own number, or the command's wall time.
-- `Languages: A(xx.xx%), B(yy.yy%), C(zz.zz%)`: the top 3 (or fewer) languages by lines of code over the repo's tracked files (`git ls-files` + `wc -l`; outside git, `find`). Only programming and markup languages count (as on GitHub), not docs or data (Markdown, JSON, LICENSE); vendored/build folders are skipped. Refreshes every 30 s and after file edits.
-
-### 3.7 Animation widget (feedback round 5)
-
-A fifth widget, full width, taking every row the other widgets leave (`size: 'fill'`), that plays any animated piece from ascii-magic.com.
-
-- **Which piece:** `ANIMATION_URL`, read from the process environment, else the project's `.env`, else the mod's own `.env`, else the default `https://www.ascii-magic.com/ascii/cpu-cores`. Re-read every 5 s, so editing `.env` switches pieces live. Only `https://www.ascii-magic.com/ascii/<slug>` URLs are accepted.
-- **How pieces work:** each is an ES module (`/ascii/pieces/<slug>.js`) exporting `meta` (cols, rows, fps, palette) and `create()`, which returns `t => frame` (text plus one colour key per cell), built on `/ascii/lib/kit.js` (some also on `lib/scene.js` or `lib/image.js`). MIT-licensed (npm `ascii-magic-art`; two photo pieces are Unsplash-licensed).
-- **Getting the files:** the default piece and `kit.js` ship in `ascii/` (offline, no download). Any other piece is downloaded once with `curl`, along with everything it imports, into `~/.claude/visualscan/ascii/`, and reused after that.
-- **Running:** `hooks/ascii-runner.mjs` under `node --permission`, reading only the piece's folder (no network, writes or child processes), prints one JSON line per frame at the piece's fps (capped at 15).
-- **Drawing:** the widget is a `Raster`; each frame is fitted (shrunk with nearest-cell sampling, aspect kept, or centred), coloured from the piece's palette on the theme background, and painted with `$.ui.blit`, without re-rendering the pane.
-- **Title** is the piece's name (e.g. "World Map Pings"); errors (bad URL, failed download, no Node) show in the widget body.
-
-## 4. Architecture
-
-```
-turn.start / turn.step (stream) / turn.complete ─┐
-tool.call                                        ├─► state atom ($.state) ─► ui.render (Pane)
-session.compact                                  │                       └─► state.json (throttled)
-$.session.usage() (polled every 1 s)             ┘
-```
-
-- **Mod location (dev):** `~/.claude/dev-mods/<session>/visualscan/` (hot-reloads while building); copy into this repo for keeping and sharing.
+### 1.6 Animation widget (fill)
+- Plays any piece from https://www.ascii-magic.com/ascii.
+- **Choosing the piece:** `ANIMATION_URL`, looked up in this order:
+  1. the process environment
+  2. the project's `.env`
+  3. the mod's `.env`
+  4. the default, `https://www.ascii-magic.com/ascii/cpu-cores`
+  `.env` is re-read every 5 s, so pieces switch live. Only `ascii-magic.com/ascii/<slug>` URLs are accepted.
 - **Files:**
-  - `.claude-plugin/plugin.json`: name `visualscan`, version, description, `types`
-  - `hooks/hooks.json`: `{ "modules": ["./register.tsx"] }`
-  - `hooks/register.tsx`: hooks, state and pane rendering
-  - `hooks/models.ts`: the fixed model specs table
-  - `hooks/actions.ts`: action enum, tool label map, priority rules
-  - `types/index.d.ts`: the `$.state` contract
-  - `hooks/*.test.ts`: tests for action detection and the rate math
-- **Pane:** opened on `session.start`; a `/visualscan` command reopens it. It opens on its own only when the terminal is wide enough (about 110–144+ columns); a wide terminal is the stream setup.
-- **Hooks used:**
-  - `turn.step` (async generator): note when the request was sent, set `Inference`, then pass chunks through and read each one's kind for Thinking / Responding / tool name; read `usage` from the result for the token graph.
-  - `tool.call`: the tool's raw name while `next(e)` runs.
-  - `session.compact`: Compaction while it runs.
-  - `turn.complete`: Finished.
-  - `$.clock.every(1000)`: refresh `$.session.usage()`, move the graph window forward, write JSON.
-- **The mod only observes:** every hook passes events through unchanged (`next(e)` / `yield*`), so it never changes what the model sees or does.
+  - The default piece and `lib/kit.js` are bundled in `ascii/` (MIT).
+  - Other pieces are downloaded once with `curl`, along with their relative imports, into `~/.claude/visualscan/ascii/`.
+- **Running:** `hooks/ascii-runner.mjs` runs under `node --permission`, with read access only to the piece's folder. It prints one JSON frame per line, capped at 15 fps.
+- **Drawing:** a `Raster`, painted per frame with `$.ui.blit`, so the rest of the pane isn't re-rendered.
+  - The widget's height matches the piece's own cols:rows ratio at full width. If there's no room for that, it fits the height and centres the piece.
+  - Picture rows are sampled to the nearest cell.
+  - Rows with letters or digits are laid out word by word, so labels never get misspelled.
+  - The first and last rows are always kept.
+- **Tested pieces:** cpu-cores (80×22), world-map-pings (100×32), campfire (80×34, 47-colour palette).
+
+### 1.7 Theme
+- All colours come from `hooks/theme.ts`:
+  - `BACKGROUND` `#000000` (black; previously navy `#000080`)
+  - `TEXT_PRIMARY` goldenrod `#DAA520`, for text, titles and round borders
+  - `TEXT_SECONDARY` white `#FFFFFF`, for secondary text, the empty part of the context bar and the graph baseline
+- The pane background is set through `$.ui.open({ backgroundColor })`.
+
+### 1.8 State file
+- `~/.claude/visualscan/state.json` (mode 600) holds the whole snapshot: model, context, cost, tokens, action, project, animation.
+- It's written every 1 s tick, plus on changes (throttled to 250 ms).
+- It's meant for a future herdr panel or OBS overlay.
+
+### 1.9 Repo and distribution
+- `.claude-plugin/marketplace.json` makes the repo its own marketplace.
+- README, GPLv3 `LICENSE`, `.env.example`. `.env` is gitignored.
+- Tests are in `hooks/visualscan.test.tsx` (14 passing); `claude plugin validate` passes, and `tsc` is clean.
 
 ---
 
-## 5. State JSON for herdr (feedback #3)
+## 2. Development notes
 
-Written every tick (1 s), plus right away when the action changes (at most 4 writes/s).
+### 2.1 Local setup (the repo is the primary copy)
+- `~/.claude/settings.json` sets `"env": { "CLAUDE_CODE_PLUGIN_DIRS": "/Users/natnael/Youtube Projects/VisualScan" }`, so every session loads the mod from this folder and hot-reloads it when a turn ends.
+- This session's mod folder, `~/.claude/dev-mods/<session>/visualscan`, is a symlink to the repo.
+- Don't also `/plugin install` VisualScan from GitHub on this machine: that loads a second copy that only updates on push.
 
-- Path: `~/.claude/visualscan/state.json` (fixed, so any reader finds it whatever the repo)
-- Written whole each time. If partial reads turn up, switch to writing a temp file and renaming it.
-
-```json
-{
-  "version": 1,
-  "updatedAt": 1763200000000,
-  "model": { "id": "claude-opus-5-5", "name": "Opus 5.5", "effort": "high",
-             "contextWindow": 200000, "maxOutput": 64000, "knowledgeCutoff": "2026-06" },
-  "context": { "used": 84213, "total": 200000, "percent": 42.1 },
-  "cost": { "usd": 3.42 },
-  "tokens": {
-    "inputPerSec": 18400, "inputPerSecPeak": 61200, "outputPerSec": 72,
-    "history": [0, 0, 12000, 18400],
-    "totals": { "input": 1200, "cacheRead": 980000, "cacheWrite": 40000, "output": 21000, "requests": 37 }
-  },
-  "action": { "kind": "tool", "label": "Tool: Shell", "tool": "Bash", "since": 1763199998000 }
-}
+### 2.2 Commands
+```
+npx -y -p typescript@5.6.3 tsc -p .   # type-check (tsconfig extends .claude-plugin/types/)
+claude plugin test .                  # unit tests
+claude plugin validate .              # manifest + module checks
 ```
 
-A future herdr mod reads this with `readTextFile` on a timer (or `watchFolder`) and draws its own panel. An OBS browser overlay could read the same file.
+### 2.3 Layout of the code
+| File | What it holds |
+|---|---|
+| `hooks/register.tsx` | The hooks, module state, snapshot `build()`, `publish()` (state atom + state.json), 1 s tick, CI and language refresh |
+| `hooks/core.ts` | `Tracker` (action priority), raw labels, `Rate` (token buckets), graph rows, bar, number formatting |
+| `hooks/models.ts` | Model specs table |
+| `hooks/project.ts` | Test-output parsing, CI check-run summary, language shares |
+| `hooks/widgets.tsx` | Widget list, layout (`layoutWidgets`), rendering |
+| `hooks/animation.ts` | Pure helpers: `.env` parsing, slug and import checks, frame → Raster cells |
+| `hooks/player.ts` | Animation player: URL resolution, download, sandboxed runner, blit |
+| `hooks/ascii-runner.mjs` | Node script that plays one piece and prints JSON frames |
+| `hooks/theme.ts` | Colours and borders |
+| `types/index.d.ts` | `$.state` contract (`Snapshot`, shape tag `snapshot-3`) |
+
+### 2.4 Engine facts learned
+- **Hooks:** `turn.step` is an async generator. Its chunks have kinds `thinking`, `text`, `tool` and `stop`, and the stop chunk carries `usage`. The API reports input tokens once per request, so the per-second input rate is calculated, not measured.
+- **Raster:** `cells` is base64 of little-endian u32 triplets `[codePoint, fg, bg]`, where `0x01000000` means the terminal default. Characters must be printable, one cell wide, and in the BMP; anything else is drawn as `*`.
+- **Reloads:** a reload re-runs `register` and `session.start`. `$.state` survives a reload; module variables start over. Change the shape tag in `types/index.d.ts` whenever the snapshot changes.
+- **ascii-magic pieces:**
+  - Each piece is an ES module exporting `meta` {slug, name, cols, rows, fps, palette, params?} and a default `create(values?)` that returns `t => string | {text, color}`.
+  - Imports: 731 of the 734 pieces use `lib/kit.js`, 92 use `lib/scene.js`, 3 use `lib/image.js`.
+- **Node's permission model** checks real paths, so links must be resolved first (done with `realpath`).
+
+### 2.5 Working with Claude Code on this repo
+- Edits to this folder are edits to a live, loaded mod. The auto-mode classifier sometimes declines to judge them. When that happens, changes are staged in the session scratchpad, and the user copies them in with `rsync` or `cp`.
 
 ---
 
-## 6. Later (not v1)
+## 3. Security risks
 
-- Colour coding per action and per tool
-- `Raster` pixel graph instead of the text sparkline
-- Herdr panel mod that reads `state.json`
-- OBS overlay
-- Animations for actions changing (stream flair)
-- Subagent detail (which helper, its own action)
-- Sharing the mod as a GitHub repo others can install
+| # | Risk | Current mitigation | To do |
+|---|---|---|---|
+| S1 | **Downloaded pieces are third-party code that runs on the machine.** If ascii-magic.com were compromised, any piece could be malicious. | Pieces run under `node --permission`, reading only the piece folder: no network, file writes, child processes, workers or addons. Imports must stay inside the library root. Only `ascii-magic.com/ascii/<slug>` URLs are accepted. | Node documents its permission model as a safety net, not a full sandbox. Add OS-level sandboxing (`sandbox-exec` on macOS, or a container), and limit memory (`--max-old-space-size`) and CPU time. |
+| S2 | **No integrity check on downloads.** Files are trusted as served, and the cache is trusted forever. | HTTPS only (`--proto =https`); 20 s timeout. | Record a SHA-256 per file, or pin to the npm `ascii-magic-art` package with its registry integrity hash, and verify before running. |
+| S3 | **Cache poisoning.** Anything that can write to `~/.claude/visualscan/ascii/` can change code that runs on the next start. | That folder is only readable by the runner. | Verify the hashes from S2 at every start, not only at download. |
+| S4 | **A project's `.env` can choose the piece.** A cloned repo can pick which piece plays. | Limited to ascii-magic.com slugs. | Optionally only read the mod's own `.env`, or ask before playing a piece named by a project. |
+| S5 | **Running `git` and `gh` inside whatever repo the session is in** (Project widget). Repo-local git config, such as `core.fsmonitor`, can run commands. | Read-only commands only (`ls-files`, `rev-parse`, `remote get-url`, `gh api`). | Run git with `-c core.fsmonitor=false -c core.hooksPath=/dev/null` and a safe environment. |
+| S6 | **Information on stream.** The pane shows cost, model, repo languages and test results; `state.json` holds the same data. | `state.json` is mode 600; the pane shows no prompts, file contents or secrets. | Keep it that way: never put prompt text, tool inputs or paths in the snapshot. |
+| S7 | **Resource use by pieces** (an endless loop or a memory blow-up). | Frames capped at 15 fps. | Limit memory and CPU (see S1), and add a watchdog that restarts or stops a runner that goes silent or floods output. |
 
 ---
 
-## 7. Build steps
+## 4. Bugs to patch
 
-1. Scaffold the mod folder (manifest, hooks.json, types contract).
-2. `actions.ts`: enum, label map, priority; unit tests.
-3. Token-rate math (spreading, 1 s buckets, rolling average); unit tests.
-4. Hooks: `turn.step`, `tool.call`, `session.compact`, `turn.complete`, 1 s clock.
-5. Pane render: stat sheet, sparkline, action box.
-6. `state.json` writer.
-7. `claude plugin validate`, `tsc`, `claude plugin test`.
-8. Load it live, run a real coding prompt, and check each action shows (thinking, a shell command, a file edit, a web search, `/compact`).
+| # | Bug | Detail | Fix idea |
+|---|---|---|---|
+| B1 | **Orphaned runner processes** (confirmed) | On 2026-11-25, three `ascii-runner.mjs campfire` processes were still running after 4–8 days: earlier reloads and sessions never stopped theirs. A reload resets the module's `generation` counter, so the old loop never sees that a newer piece took over. | Keep each runner's PID in `$.state` or a pidfile under `~/.claude/visualscan/`, and kill it on reload and on `session.end`. In the runner, exit when stdout closes or the parent dies (poll `process.ppid`). |
+| B2 | Art made of letters is mis-laid out | Rows containing letters or digits are treated as text and laid out word by word. Pieces whose picture *is* letters (matrix rain, glyph art) would be squeezed wrongly. | Treat a row as text only if it looks like words (short runs separated by spaces, mostly alphanumeric), or let a per-piece setting decide. |
+| B3 | Downloaded pieces never refresh | Site updates are never fetched. | Add a cache version or ETag check, or a `/visualscan refresh` command. |
+| B4 | Layout jump on piece start | Until `meta` arrives, the widget takes every spare row, then shrinks to the piece's ratio. | Cache each slug's `cols`/`rows`, or keep the previous height until the meta arrives. |
+| B5 | Empty space below the animation on tall panes | At full width the ratio sets the height, so spare rows go unused. | Let the empty space go to the other widgets (e.g. taller graph), or offer a "fill height" mode that crops. |
+| B6 | Pieces with `lib/image.js` (photo pieces) are untested | They may need to load image assets, which the sandbox or the import scan may block. | Test the 3 pieces; download their assets with the import set. |
+| B7 | Wide or emoji characters drawn as `*` | Needed by the Raster's one-cell rule. | Map common wide glyphs to one-cell look-alikes. |
+| B8 | Old Node versions fail | `--permission` needs a recent Node (tested on v26.7.0); older ones exit with an error. | Check `node --version` first and show a clear message in the widget. |
+| B9 | `state.json` written in place | A reader could see a half-written file. | Write to a temp file and rename it. |
+| B10 | The Tests line never uses CI for this repo | The repo has no GitHub Actions, so it always falls back to local results. | Add a workflow (see 5.1). |
+| B11 | The input rate is an estimate | The API gives one total per request, so the curve is spread, not measured. | Document it on screen (hover or footnote); nothing to fix in the API. |
+| B12 | The model table needs manual updates | New models show without specs until added. | Fetch specs from the Models API if it becomes available to mods, or warn on an unknown id. |
 
-## 8. Open questions / risks
+---
 
-- **Rate accuracy:** the input rate is calculated, not measured (see 3.2).
-- **Pane width:** the terminal needs to be wide enough for the pane to open on its own.
-- **Thinking visibility:** on some models or settings, thinking may arrive summarised or hidden; the action still shows as Thinking while those chunks arrive.
-- **Model specs table:** has to be kept up to date by hand as new models ship.
+## 5. Future upgrades
+
+### 5.1 Near term
+- **CI:** a GitHub Actions workflow running `tsc` and `claude plugin test`, so the Tests line shows real CI results.
+- **Per-action colours** via `theme.action` (e.g. thinking, text, tool kinds).
+- **Widget toggling and placement:** a `/visualscan widgets` command, with settings saved through `$.store` (enabled, order, size).
+- **Theme presets** (navy, black, royalblue…) chosen in `.env` or by command.
+- **Animation:** a `/visualscan animation <url>` command; piece parameters from `.env` (pieces' `meta.params`); an option to pause the animation while the agent is busy, or to react to its state.
+
+### 5.2 Later
+- **Herdr panel** reading `state.json` (herdr mods can read files on a timer).
+- **OBS browser overlay** reading `state.json`.
+- **Subagent detail:** which helper is running, and its own current action.
+- **Action-change effects** for stream flair.
+- **Directory listing:** an icon, screenshots, and submission to the plugin directory.
+- **Other agents:** an OpenCode plugin that writes the same `state.json`.
+
+---
+
+## 6. Feedback history (decisions made)
+1. **Labels:** raw engine names for actions; only `Finished` is hand-written. There's no `Tool:` prefix.
+2. **Widgets:** every element is a widget, half width by default, with toggling and placement to come. The Tokens graph is always shown, with the now/peak text.
+3. **Theme:**
+   - The first colours were cornflowerblue → royalblue → navy backgrounds with goldenrod text and borders; grey became white.
+   - The colour constants were then renamed to `BACKGROUND` / `TEXT_PRIMARY` / `TEXT_SECONDARY`, and the background is now black.
+4. **State file:** JSON written every tick, for herdr or OBS.
+5. **Project widget:** prefers GitHub CI over local test results. Languages are the top 3 by lines of code, shown with 2 decimals.
+6. **Animation widget:**
+   - It's chosen by `.env` `ANIMATION_URL`, with `cpu-cores` as the default.
+   - The default piece is bundled; other pieces are downloaded on demand.
+   - It fills the full width at the piece's own ratio, and labels stay unbroken.
