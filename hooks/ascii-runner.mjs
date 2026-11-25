@@ -32,7 +32,13 @@ try {
 
   const draw = create()
   const fps = Math.max(1, Math.min(Number(meta.fps) || 10, Number(maxFpsArg) || 30))
-  write({ type: 'meta', name: meta.name ?? slug, cols: meta.cols, rows: meta.rows, fps, palette: meta.palette ?? {} })
+  // If the mod's process goes away, so does this one (no orphans).
+  const parent = process.ppid
+  setInterval(() => {
+    if (process.ppid !== parent) process.exit(0)
+  }, 2000).unref()
+
+  write({ type: 'meta', pid: process.pid, name: meta.name ?? slug, cols: meta.cols, rows: meta.rows, fps, palette: meta.palette ?? {} })
 
   const start = performance.now()
   const tick = () => {

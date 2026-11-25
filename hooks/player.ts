@@ -35,6 +35,12 @@ let generation = 0
 let nextEnvCheck = 0
 let paneId = ''
 let onChange: () => void = () => {}
+let pidFile = '' // this session's running player, so a reload can stop the old one
+let starting: Promise<void> | null = null
+let restartable = false // the piece stopped by itself: try again at the next check
+let failures = 0 // stops in a row without a frame
+let myPid = '' // the runner this module started last
+const MAX_FAILURES = 5
 
 const ink = () => hexColor(typeof theme.text === 'string' ? theme.text : undefined)
 const background = () => hexColor(typeof theme.background === 'string' ? theme.background : undefined)
@@ -129,8 +135,30 @@ async function realPath($: EngineInterface, path: string): Promise<string> {
   }
 }
 
+/** Stops the player recorded for this session, if it is still a VisualScan runner. */
+async function stopRecorded($: EngineInterface): Promise<void> {
+  if (!pidFile) return
+  const text = await readText($, pidFile)
+  const pid = text?.trim()
+  if (!pid || !/^\d+$/.test(pid)) return
+  try {
+    const ps = await $.process.run(['ps', '-p', pid, '-o', 'command='], { timeoutMs: 5000 })
+    if (ps.exitCode === 0 && ps.stdout.includes('ascii-runner.mjs')) {
+      await $.process.run(['kill', pid], { timeoutMs: 5000 })
+    }
+  } catch {
+    // already gone
+  }
+  try {
+    await $.fs.write(pidFile, '')
+  } catch {
+    // nothing to clear
+  }
+}
+
 async function play($: EngineInterface, url: string, cache: string): Promise<void> {
   const gen = ++generation
+  restartable = false
   meta = null
   lastFrame = null
   const slug = slugFromUrl(url)
@@ -152,6 +180,8 @@ async function play($: EngineInterface, url: string, cache: string): Promise<voi
   // Node's sandbox checks real paths: resolve links (the mod may be reached through one).
   dir = await realPath($, dir)
   const runner = await realPath($, `${$.plugin.root}/hooks/ascii-runner.mjs`)
+  await stopRecorded($) // one player per session, even across reloads
+  if (gen !== generation) return
   const argv = ['node', '--permission', `--allow-fs-read=${dir}`, `--allow-fs-read=${runner}`, runner, dir, slug, String(MAX_FPS)]
   let buffer = ''
   try {
@@ -170,7 +200,11 @@ async function play($: EngineInterface, url: string, cache: string): Promise<voi
     if (gen === generation) setState({ url, slug, status: 'error', message: `could not start node: ${String((e as Error).message ?? e)}` })
     return
   }
-  if (gen === generation && state?.status !== 'error') setState({ url, slug, name: (meta as Meta | null)?.name, status: 'error', message: 'the piece stopped' })
+  if (gen === generation && state?.status !== 'error') {
+    failures = lastFrame ? 0 : failures + 1
+    restartable = failures < MAX_FAILURES
+    setState({ url, slug, name: (meta as Meta | null)?.name, status: 'error', message: restartable ? 'the piece stopped; restarting…' : 'the piece stopped' })
+  }
 }
 
 async function onLine($: EngineInterface, line: string, url: string, slug: string): Promise<void> {
@@ -187,6 +221,14 @@ async function onLine($: EngineInterface, line: string, url: string, slug: strin
       rows: Number(msg.rows) || undefined,
       fps: Number(msg.fps) || 10,
       palette: (msg.palette as Record<string, string>) ?? {},
+    }
+    if (pidFile && typeof msg.pid === 'number') {
+      myPid = String(msg.pid)
+      try {
+        await $.fs.write(pidFile, String(msg.pid))
+      } catch {
+        // can't record it: the runner still exits with its parent
+      }
     }
     setState({ url, slug, name: meta.name, status: 'playing' })
   } else if (msg.type === 'frame' && typeof msg.text === 'string') {
@@ -209,14 +251,33 @@ export async function startAnimation(
 ): Promise<void> {
   paneId = opts.pane
   onChange = opts.changed
-  const url = await resolveUrl($, opts.cwd)
-  void play($, url, opts.cache)
+  starting = (async () => {
+    try {
+      const id = await $.session.id()
+      pidFile = `${opts.cache.slice(0, opts.cache.lastIndexOf('/'))}/runner-${id}.pid`
+    } catch {
+      pidFile = ''
+    }
+    await stopRecorded($) // a player the module before this reload left running
+    const url = await resolveUrl($, opts.cwd)
+    void play($, url, opts.cache)
+  })()
+  await starting
 }
 
 /** From the 1 s tick: picks up an edited .env and switches pieces. */
 export async function checkAnimationUrl($: EngineInterface, now: number, opts: { cwd?: string; cache: string }): Promise<void> {
-  if (now < nextEnvCheck) return
+  if (!starting || now < nextEnvCheck) return
   nextEnvCheck = now + ENV_CHECK_MS
+  await starting
   const url = await resolveUrl($, opts.cwd)
-  if (url !== state?.url) void play($, url, opts.cache)
+  if (url !== state?.url) {
+    failures = 0
+    void play($, url, opts.cache)
+  } else if (restartable && state?.status === 'error') {
+    // Only if the session's player is still ours: a reloaded module may own it now.
+    const owner = pidFile ? (await readText($, pidFile))?.trim() : ''
+    if (owner && owner !== myPid) restartable = false
+    else void play($, url, opts.cache)
+  }
 }
