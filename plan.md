@@ -4,7 +4,7 @@ A Claude Code side pane for coding streams that shows viewers, live, what the AI
 
 - Repo: https://github.com/natnaelmichael/VisualScan (public, GPL-3.0-only)
 - Install (others): `/plugin install visualscan --marketplace natnaelmichael/VisualScan`
-- Last updated: 2026-11-25
+- Last updated: 2026-11-30 (1.0.0, prepared for the plugin directory)
 
 ---
 
@@ -61,7 +61,7 @@ A Claude Code side pane for coding streams that shows viewers, live, what the AI
   - Refreshes every 30 s and after file edits.
 
 ### 1.6 Animation widget (fill)
-- Plays any piece from https://www.ascii-magic.com/ascii.
+- Plays one of 15 bundled pieces from https://www.ascii-magic.com/ascii, or any other piece when downloads are allowed.
 - **Choosing the piece:** `ANIMATION_URL`, looked up in this order:
   1. the process environment
   2. the project's `.env`
@@ -69,15 +69,15 @@ A Claude Code side pane for coding streams that shows viewers, live, what the AI
   4. the default, `https://www.ascii-magic.com/ascii/cpu-cores`
   `.env` is re-read every 5 s, so pieces switch live. Only `ascii-magic.com/ascii/<slug>` URLs are accepted.
 - **Files:**
-  - The default piece and `lib/kit.js` are bundled in `ascii/` (MIT).
-  - Other pieces are downloaded once with `curl`, along with their relative imports, into `~/.claude/visualscan/ascii/`.
+  - 15 pieces and `lib/kit.js` are bundled in `ascii/` (MIT, unchanged from npm `ascii-magic-art@1.1.0`; listed in `ascii/README.md`).
+  - Other pieces are downloaded only when `VISUALSCAN_ALLOW_DOWNLOADS=1` is set (env, then the project's `.env`, then the mod's `.env`): once with `curl`, along with their relative imports, into `<CLAUDE_PLUGIN_DATA>/ascii/`. Without it, the widget says the piece isn't bundled. Turning the flag on or off is picked up at the next 5 s check.
 - **Running:** `hooks/ascii-runner.mjs` runs under `node --permission`, with read access only to the piece's folder. It prints one JSON frame per line, capped at 15 fps.
 - **Drawing:** a `Raster`, painted per frame with `$.ui.blit`, so the rest of the pane isn't re-rendered.
   - The widget's height matches the piece's own cols:rows ratio at full width. If there's no room for that, it fits the height and centres the piece.
   - Picture rows are sampled to the nearest cell.
   - Rows with letters or digits are laid out word by word, so labels never get misspelled.
   - The first and last rows are always kept.
-- **Tested pieces:** cpu-cores (80×22), world-map-pings (100×32), campfire (80×34, 47-colour palette).
+- **Tested pieces:** all 15 bundled pieces run under the sandboxed runner; cpu-cores (80×22), world-map-pings (100×32) and campfire (80×34, 47-colour palette) were checked in the pane.
 
 ### 1.7 Theme
 - All colours come from `hooks/theme.ts`:
@@ -87,7 +87,7 @@ A Claude Code side pane for coding streams that shows viewers, live, what the AI
 - The pane background is set through `$.ui.open({ backgroundColor })`.
 
 ### 1.8 State file
-- `~/.claude/visualscan/state.json` (mode 600) holds the whole snapshot: model, context, cost, tokens, action, project, animation.
+- `<CLAUDE_PLUGIN_DATA>/state.json` (the plugin's own data folder, from `$.process.hookEnv()`) holds the whole snapshot: model, context, cost, tokens, action, project, animation.
 - It's written every 1 s tick, plus on changes (throttled to 250 ms).
 - It's meant for a future herdr panel or OBS overlay.
 
@@ -146,9 +146,9 @@ claude plugin validate .              # manifest + module checks
 |---|---|---|---|
 | S1 | **Downloaded pieces are third-party code that runs on the machine.** If ascii-magic.com were compromised, any piece could be malicious. | Pieces run under `node --permission`, reading only the piece folder: no network, file writes, child processes, workers or addons. Imports must stay inside the library root. Only `ascii-magic.com/ascii/<slug>` URLs are accepted. | Node documents its permission model as a safety net, not a full sandbox. Add OS-level sandboxing (`sandbox-exec` on macOS, or a container), and limit memory (`--max-old-space-size`) and CPU time. |
 | S2 | **No integrity check on downloads.** Files are trusted as served, and the cache is trusted forever. | HTTPS only (`--proto =https`); 20 s timeout. | Record a SHA-256 per file, or pin to the npm `ascii-magic-art` package with its registry integrity hash, and verify before running. |
-| S3 | **Cache poisoning.** Anything that can write to `~/.claude/visualscan/ascii/` can change code that runs on the next start. | That folder is only readable by the runner. | Verify the hashes from S2 at every start, not only at download. |
+| S3 | **Cache poisoning.** Anything that can write to `<CLAUDE_PLUGIN_DATA>/ascii/` can change code that runs on the next start. | That folder is only readable by the runner. | Verify the hashes from S2 at every start, not only at download. |
 | S4 | **A project's `.env` can choose the piece.** A cloned repo can pick which piece plays. | Limited to ascii-magic.com slugs. | Optionally only read the mod's own `.env`, or ask before playing a piece named by a project. |
-| S5 | **Running `git` and `gh` inside whatever repo the session is in** (Project widget). Repo-local git config, such as `core.fsmonitor`, can run commands. | Read-only commands only (`ls-files`, `rev-parse`, `remote get-url`, `gh api`). | Run git with `-c core.fsmonitor=false -c core.hooksPath=/dev/null` and a safe environment. |
+| S5 | **Running `git` and `gh` inside whatever repo the session is in** (Project widget). Repo-local git config, such as `core.fsmonitor`, can run commands. | Read-only commands only (`ls-files`, `rev-parse`, `remote get-url`, `gh api`), run with `-c core.fsmonitor=false -c core.hooksPath=/dev/null`; no shell pipelines. | Run git with a clean environment too. |
 | S6 | **Information on stream.** The pane shows cost, model, repo languages and test results; `state.json` holds the same data. | `state.json` is mode 600; the pane shows no prompts, file contents or secrets. | Keep it that way: never put prompt text, tool inputs or paths in the snapshot. |
 | S7 | **Resource use by pieces** (an endless loop or a memory blow-up). | Frames capped at 15 fps. | Limit memory and CPU (see S1), and add a watchdog that restarts or stops a runner that goes silent or floods output. |
 
@@ -158,7 +158,7 @@ claude plugin validate .              # manifest + module checks
 
 | # | Bug | Detail | Fix idea |
 |---|---|---|---|
-| B1 | ~~Orphaned runner processes~~ **Fixed 2026-11-25** | Three `ascii-runner.mjs` processes were found running for 4–8 days: hot reloads left the previous module's player running. | Each player reports its pid; the mod records it in `~/.claude/visualscan/runner-<session>.pid` and kills it (after checking it is an `ascii-runner.mjs`) on every load and before each new piece. The runner exits by itself when its parent process changes. A piece that stops is restarted at the next 5 s check (up to 5 times in a row without a frame), but only by the module that owns the pidfile. |
+| B1 | ~~Orphaned runner processes~~ **Fixed 2026-11-25** | Three `ascii-runner.mjs` processes were found running for 4–8 days: hot reloads left the previous module's player running. | Each player reports its pid; the mod records it in `<CLAUDE_PLUGIN_DATA>/runner-<session>.pid` and kills it (after checking it is an `ascii-runner.mjs`) on every load and before each new piece. The runner exits by itself when its parent process changes. A piece that stops is restarted at the next 5 s check (up to 5 times in a row without a frame), but only by the module that owns the pidfile. |
 | B2 | Art made of letters is mis-laid out | Rows containing letters or digits are treated as text and laid out word by word. Pieces whose picture *is* letters (matrix rain, glyph art) would be squeezed wrongly. | Treat a row as text only if it looks like words (short runs separated by spaces, mostly alphanumeric), or let a per-piece setting decide. |
 | B3 | Downloaded pieces never refresh | Site updates are never fetched. | Add a cache version or ETag check, or a `/visualscan refresh` command. |
 | B4 | Layout jump on piece start | Until `meta` arrives, the widget takes every spare row, then shrinks to the piece's ratio. | Cache each slug's `cols`/`rows`, or keep the previous height until the meta arrives. |
@@ -187,7 +187,7 @@ claude plugin validate .              # manifest + module checks
 - **OBS browser overlay** reading `state.json`.
 - **Subagent detail:** which helper is running, and its own current action.
 - **Action-change effects** for stream flair.
-- **Directory listing:** an icon, screenshots, and submission to the plugin directory.
+- **Directory listing:** icon added and the 1.0.0 release prepared (bundled pieces, opt-in downloads, plugin data folder, README disclosure); submitted through https://claude.ai/directory/manage. Screenshots still to add.
 - **Other agents:** an OpenCode plugin that writes the same `state.json`.
 
 ---
@@ -202,5 +202,5 @@ claude plugin validate .              # manifest + module checks
 5. **Project widget:** prefers GitHub CI over local test results. Languages are the top 3 by lines of code, shown with 2 decimals.
 6. **Animation widget:**
    - It's chosen by `.env` `ANIMATION_URL`, with `cpu-cores` as the default.
-   - The default piece is bundled; other pieces are downloaded on demand.
+   - 15 pieces are bundled; other pieces are downloaded only when `VISUALSCAN_ALLOW_DOWNLOADS=1` is set (needed for the plugin directory's policy on external resources).
    - It fills the full width at the piece's own ratio, and labels stay unbroken.

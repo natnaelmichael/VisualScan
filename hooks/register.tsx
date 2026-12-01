@@ -4,7 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Snapshot } from '../types'
 import { Rate, Tracker } from './core'
 import { lookupModel } from './models'
-import { githubRepo, isTestCommand, languageShares, parseTestOutput, summarizeCheckRuns } from './project'
+import { githubRepo, isTestCommand, languageOf, languageShares, parseTestOutput, summarizeCheckRuns } from './project'
 import type { CheckRun } from './project'
 import type { LanguageShare, TestResult } from '../types'
 import { theme } from './theme'
@@ -33,7 +33,6 @@ let usage: { context?: Snapshot['context']; cost?: Snapshot['cost'] } = {}
 let actionLabel = ''
 let actionSince = 0
 let statePath: string | undefined
-let asciiCache = ''
 let cwd: string | undefined
 let ciTests: TestResult | null = null
 let localTests: TestResult | null = null
@@ -46,7 +45,14 @@ let langBusy = false
 const CI_EVERY_MS = 30_000
 const CI_WHILE_RUNNING_MS = 10_000
 const LANG_EVERY_MS = 30_000
+const WC_BATCH = 200
 let lastWrite = 0
+
+/**
+ * git, with the repo's own fsmonitor and hooks turned off: a cloned repo's
+ * config can't run commands through VisualScan's read-only calls.
+ */
+const GIT = ['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null']
 
 function build(now: number): Snapshot {
   const action = tracker.action()
@@ -169,9 +175,9 @@ async function refreshCi($: EngineInterface, now: number): Promise<void> {
   nextCiAt = now + CI_EVERY_MS
   try {
     const opts = cwd ? { cwd, timeoutMs: 15_000 } : { timeoutMs: 15_000 }
-    const remote = await $.process.run(['git', 'remote', 'get-url', 'origin'], opts)
+    const remote = await $.process.run([...GIT, 'remote', 'get-url', 'origin'], opts)
     const repo = remote.exitCode === 0 ? githubRepo(remote.stdout) : null
-    const head = await $.process.run(['git', 'rev-parse', 'HEAD'], opts)
+    const head = await $.process.run([...GIT, 'rev-parse', 'HEAD'], opts)
     const sha = head.exitCode === 0 ? head.stdout.trim() : ''
     if (!repo || !sha) {
       ciTests = null
@@ -198,14 +204,24 @@ async function refreshLanguages($: EngineInterface, now: number): Promise<void> 
   nextLangAt = now + LANG_EVERY_MS
   try {
     const opts = cwd ? { cwd, timeoutMs: 20_000 } : { timeoutMs: 20_000 }
-    let res = await $.process.run(['sh', '-c', 'git ls-files -z | xargs -0 wc -l'], opts)
-    if (res.exitCode !== 0 || !res.stdout.trim()) {
-      res = await $.process.run(
-        ['sh', '-c', "find . -type f -not -path '*/.git/*' -not -path '*/node_modules/*' -print0 | xargs -0 wc -l"],
+    // No shell: list the files, then count lines of the ones in a known language.
+    let files: string[] = []
+    const ls = await $.process.run([...GIT, 'ls-files', '-z'], opts)
+    if (ls.exitCode === 0) files = ls.stdout.split('\0').filter(Boolean)
+    if (files.length === 0) {
+      const found = await $.process.run(
+        ['find', '.', '-type', 'f', '-not', '-path', '*/.git/*', '-not', '-path', '*/node_modules/*', '-print0'],
         opts,
       )
+      if (found.exitCode === 0) files = found.stdout.split('\0').filter(Boolean).map(f => f.replace(/^\.\//, ''))
     }
-    languages = languageShares(res.stdout)
+    const counted = files.filter(f => languageOf(f) !== undefined)
+    let out = ''
+    for (let i = 0; i < counted.length; i += WC_BATCH) {
+      const res = await $.process.run(['wc', '-l', '--', ...counted.slice(i, i + WC_BATCH)], opts)
+      out += `${res.stdout}\n`
+    }
+    languages = languageShares(out)
   } catch {
     // keep the last reading
   } finally {
@@ -219,7 +235,7 @@ async function tick($: EngineInterface): Promise<void> {
     const now = await $.clock.now()
     void refreshCi($, now)
     void refreshLanguages($, now)
-    if (asciiCache) void checkAnimationUrl($, now, { cwd, cache: asciiCache })
+    void checkAnimationUrl($, now, { cwd })
   } catch {
     // next tick
   }
@@ -248,15 +264,14 @@ export const register: Register = on => {
     const started = await next(e)
     cwd = e.cwd
     await restore($)
+    // Everything VisualScan writes lives in the plugin's own data folder.
+    let dataDir: string | undefined
     try {
-      const home = await $.env.get('HOME')
-      if (home) {
-        statePath = `${home}/.claude/visualscan/state.json`
-        asciiCache = `${home}/.claude/visualscan/ascii`
-      }
+      dataDir = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA || undefined
     } catch {
-      statePath = undefined
+      dataDir = undefined // no state file, no downloads; bundled pieces still play
     }
+    statePath = dataDir ? `${dataDir}/state.json` : undefined
     try {
       await $.command.register({ name: 'visualscan', description: 'Open the VisualScan pane' })
       $.clock.every(TICK_MS, () => void tick($))
@@ -264,7 +279,7 @@ export const register: Register = on => {
       // the pane still draws from events
     }
     void $.ui.open(paneArgs())
-    if (asciiCache) void startAnimation($, { cwd, cache: asciiCache, pane: PANE, changed: () => void publish($) })
+    void startAnimation($, { cwd, dataDir, pane: PANE, changed: () => void publish($) })
     void tick($)
     return started
   })

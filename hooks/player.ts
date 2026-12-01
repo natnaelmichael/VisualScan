@@ -1,17 +1,20 @@
 // The Animation widget's player: picks the piece (ANIMATION_URL), makes sure
-// its files are on disk (bundled default, else downloaded once into a
-// cache), runs it in a sandboxed Node process and paints each frame into
-// the pane's Raster with $.ui.blit.
+// its files are on disk (bundled, else downloaded once into the plugin's data
+// folder, only when VISUALSCAN_ALLOW_DOWNLOADS is on), runs it in a sandboxed
+// Node process and paints each frame into the pane's Raster with $.ui.blit.
 
 import type { EngineInterface } from 'claude-code'
 
 import type { AnimationState } from '../types'
 import {
+  ALLOW_DOWNLOADS_KEY,
   ASCII_BASE,
   DEFAULT_ANIMATION_URL,
   blankCells,
   frameToWords,
   hexColor,
+  isOn,
+  notBundledMessage,
   parseEnv,
   relativeImports,
   resolveImport,
@@ -40,6 +43,8 @@ let starting: Promise<void> | null = null
 let restartable = false // the piece stopped by itself: try again at the next check
 let failures = 0 // stops in a row without a frame
 let myPid = '' // the runner this module started last
+let cache = '' // download cache in the plugin's data folder; '' when there is none
+let playing: { url: string; allowDownloads: boolean } | null = null // the settings play() last ran with
 const MAX_FAILURES = 5
 
 const ink = () => hexColor(typeof theme.text === 'string' ? theme.text : undefined)
@@ -78,21 +83,39 @@ async function readText($: EngineInterface, path: string): Promise<string | null
   }
 }
 
-/** Process env first, then the project's .env, then the mod's own .env, then the default. */
-async function resolveUrl($: EngineInterface, cwd: string | undefined): Promise<string> {
+/** The process env's value of a setting, or undefined. (`$.env.get` takes literal names.) */
+async function envValue($: EngineInterface, key: 'ANIMATION_URL' | typeof ALLOW_DOWNLOADS_KEY): Promise<string | undefined> {
   try {
-    const fromEnv = await $.env.get('ANIMATION_URL')
-    if (fromEnv) return fromEnv
+    const value = key === 'ANIMATION_URL' ? await $.env.get('ANIMATION_URL') : await $.env.get('VISUALSCAN_ALLOW_DOWNLOADS')
+    return value || undefined
   } catch {
-    // not set
+    return undefined
   }
+}
+
+/** A setting from the process env first, then the project's .env, then the mod's own .env. */
+async function resolveSetting(
+  $: EngineInterface,
+  cwd: string | undefined,
+  key: 'ANIMATION_URL' | typeof ALLOW_DOWNLOADS_KEY,
+): Promise<string | undefined> {
+  const fromEnv = await envValue($, key)
+  if (fromEnv) return fromEnv
   for (const dir of [cwd, $.plugin.root]) {
     if (!dir) continue
     const text = await readText($, `${dir}/.env`)
-    const url = text ? parseEnv(text).ANIMATION_URL : undefined
-    if (url) return url
+    const value = text ? parseEnv(text)[key] : undefined
+    if (value) return value
   }
-  return DEFAULT_ANIMATION_URL
+  return undefined
+}
+
+type Settings = { url: string; allowDownloads: boolean }
+
+async function resolveSettings($: EngineInterface, cwd: string | undefined): Promise<Settings> {
+  const url = (await resolveSetting($, cwd, 'ANIMATION_URL')) ?? DEFAULT_ANIMATION_URL
+  const allowDownloads = isOn(await resolveSetting($, cwd, ALLOW_DOWNLOADS_KEY))
+  return { url, allowDownloads }
 }
 
 /** Downloads `rel` (e.g. "pieces/x.js") and everything it imports, into `cache`. */
@@ -117,10 +140,16 @@ async function download($: EngineInterface, cache: string, rel: string, seen = n
   }
 }
 
-/** The folder holding pieces/<slug>.js and its imports: bundled, else the download cache. */
-async function pieceDir($: EngineInterface, slug: string, cache: string): Promise<string> {
+/**
+ * The folder holding pieces/<slug>.js and its imports: bundled first. A
+ * piece that isn't bundled comes from the download cache, and only when
+ * downloads are allowed (VISUALSCAN_ALLOW_DOWNLOADS); nothing is fetched otherwise.
+ */
+async function pieceDir($: EngineInterface, slug: string, allowDownloads: boolean): Promise<string> {
   const bundled = `${$.plugin.root}/ascii`
   if ((await readText($, `${bundled}/pieces/${slug}.js`)) !== null) return bundled
+  if (!allowDownloads) throw new Error(notBundledMessage(slug))
+  if (!cache) throw new Error("downloads need the plugin's data folder, which is unavailable")
   await download($, cache, `pieces/${slug}.js`)
   return cache
 }
@@ -156,8 +185,10 @@ async function stopRecorded($: EngineInterface): Promise<void> {
   }
 }
 
-async function play($: EngineInterface, url: string, cache: string): Promise<void> {
+async function play($: EngineInterface, settings: Settings): Promise<void> {
   const gen = ++generation
+  const { url } = settings
+  playing = settings
   restartable = false
   meta = null
   lastFrame = null
@@ -170,7 +201,7 @@ async function play($: EngineInterface, url: string, cache: string): Promise<voi
 
   let dir: string
   try {
-    dir = await pieceDir($, slug, cache)
+    dir = await pieceDir($, slug, settings.allowDownloads)
   } catch (e) {
     if (gen === generation) setState({ url, slug, status: 'error', message: String((e as Error).message ?? e) })
     return
@@ -244,40 +275,47 @@ async function onLine($: EngineInterface, line: string, url: string, slug: strin
   }
 }
 
-/** Starts the player; call from session.start. `changed` runs when the state changes. */
+/**
+ * Starts the player; call from session.start. `dataDir` is the plugin's data
+ * folder (download cache and pidfile); without it, only bundled pieces play
+ * and the runner isn't tracked across reloads (it still exits with its parent).
+ * `changed` runs when the state changes.
+ */
 export async function startAnimation(
   $: EngineInterface,
-  opts: { cwd?: string; cache: string; pane: string; changed: () => void },
+  opts: { cwd?: string; dataDir?: string; pane: string; changed: () => void },
 ): Promise<void> {
   paneId = opts.pane
   onChange = opts.changed
+  cache = opts.dataDir ? `${opts.dataDir}/ascii` : ''
   starting = (async () => {
-    try {
-      const id = await $.session.id()
-      pidFile = `${opts.cache.slice(0, opts.cache.lastIndexOf('/'))}/runner-${id}.pid`
-    } catch {
-      pidFile = ''
+    pidFile = ''
+    if (opts.dataDir) {
+      try {
+        pidFile = `${opts.dataDir}/runner-${await $.session.id()}.pid`
+      } catch {
+        // no session id: untracked
+      }
     }
     await stopRecorded($) // a player the module before this reload left running
-    const url = await resolveUrl($, opts.cwd)
-    void play($, url, opts.cache)
+    void play($, await resolveSettings($, opts.cwd))
   })()
   await starting
 }
 
 /** From the 1 s tick: picks up an edited .env and switches pieces. */
-export async function checkAnimationUrl($: EngineInterface, now: number, opts: { cwd?: string; cache: string }): Promise<void> {
+export async function checkAnimationUrl($: EngineInterface, now: number, opts: { cwd?: string }): Promise<void> {
   if (!starting || now < nextEnvCheck) return
   nextEnvCheck = now + ENV_CHECK_MS
   await starting
-  const url = await resolveUrl($, opts.cwd)
-  if (url !== state?.url) {
+  const settings = await resolveSettings($, opts.cwd)
+  if (settings.url !== playing?.url || settings.allowDownloads !== playing?.allowDownloads) {
     failures = 0
-    void play($, url, opts.cache)
+    void play($, settings)
   } else if (restartable && state?.status === 'error') {
     // Only if the session's player is still ours: a reloaded module may own it now.
     const owner = pidFile ? (await readText($, pidFile))?.trim() : ''
     if (owner && owner !== myPid) restartable = false
-    else void play($, url, opts.cache)
+    else void play($, settings)
   }
 }

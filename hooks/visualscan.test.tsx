@@ -98,7 +98,7 @@ test('the pane shows the action box after a tool call', async ($, on) => {
   await ui.unmount()
 })
 
-import { githubRepo, languageShares, languagesLine, parseTestOutput, summarizeCheckRuns, testsLine } from './project'
+import { githubRepo, languageOf, languageShares, languagesLine, parseTestOutput, summarizeCheckRuns, testsLine } from './project'
 
 test('test output from common runners', async () => {
   expect(parseTestOutput(' 6 pass\n 0 fail\nRan 6 tests across 1 file. [0.16s]')).toEqual({ passed: 6, total: 6, durationMs: 160 })
@@ -131,8 +131,37 @@ test('the two lines read as asked', async () => {
   expect(testsLine(null)).toBe('Tests passed: –')
 })
 
-import { frameToWords, parseEnv, relativeImports, resolveImport, slugFromUrl, wordsToBase64 } from './animation'
+import {
+  ALLOW_DOWNLOADS_KEY,
+  frameToWords,
+  isOn,
+  notBundledMessage,
+  parseEnv,
+  relativeImports,
+  resolveImport,
+  slugFromUrl,
+  wordsToBase64,
+} from './animation'
 import { layoutWidgets } from './widgets'
+
+test('downloads stay off unless the flag is set on', async () => {
+  expect(isOn(undefined)).toBe(false)
+  expect(isOn('')).toBe(false)
+  expect(isOn('0')).toBe(false)
+  expect(isOn('false')).toBe(false)
+  expect(isOn('1')).toBe(true)
+  expect(isOn(' TRUE ')).toBe(true)
+  expect(isOn('yes')).toBe(true)
+  expect(isOn(parseEnv(`${ALLOW_DOWNLOADS_KEY}=1`)[ALLOW_DOWNLOADS_KEY])).toBe(true)
+  expect(notBundledMessage('matrix-rain')).toBe('"matrix-rain" isn\'t bundled; set VISUALSCAN_ALLOW_DOWNLOADS=1 to download it')
+})
+
+test('only files in a known language are line-counted', async () => {
+  expect(languageOf('hooks/register.tsx')).toBe('TypeScript')
+  expect(languageOf('README.md')).toBe(undefined)
+  expect(languageOf('node_modules/x/index.js')).toBe(undefined)
+  expect(languageOf('Makefile')).toBe(undefined)
+})
 
 test('ANIMATION_URL from .env, only ascii-magic piece pages', async () => {
   expect(parseEnv('# c\nANIMATION_URL="https://www.ascii-magic.com/ascii/world-map-pings"\nX=1 # note').ANIMATION_URL).toBe(

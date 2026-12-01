@@ -1,12 +1,16 @@
 {
   "name": "visualscan",
-  "version": "0.1.0",
-  "description": "Stream-friendly side pane: model stats, live input tokens/sec, and the model's current action",
+  "displayName": "VisualScan",
+  "version": "1.0.0",
+  "description": "A live side pane for coding streams: the model and its cost, tokens consumed per second, the agent's current action, tests and languages, and an ASCII animation",
   "types": "./types/index.d.ts",
+  "icon": "./.claude-plugin/icon.png",
   "license": "GPL-3.0-only",
   "author": {
     "name": "natnaelmichael",
     "url": "https://github.com/natnaelmichael"
   },
-  "repository": "https://github.com/natnaelmichael/VisualScan"
+  "homepage": "https://github.com/natnaelmichael/VisualScan",
+  "repository": "https://github.com/natnaelmichael/VisualScan",
+  "keywords": ["streaming", "dashboard", "tokens", "status", "side-pane", "ascii-art"]
 }

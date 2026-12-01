@@ -20,6 +20,19 @@ export function parseEnv(text: string): Record<string, string> {
   return out
 }
 
+/** Setting that allows downloading pieces that aren't bundled. Off unless set. */
+export const ALLOW_DOWNLOADS_KEY = 'VISUALSCAN_ALLOW_DOWNLOADS'
+
+/** True for 1 / true / yes / on (any case); anything else, or unset, is off. */
+export function isOn(value: string | undefined): boolean {
+  return /^(1|true|yes|on)$/i.test((value ?? '').trim())
+}
+
+/** Shown in the widget when a piece isn't bundled and downloads are off. */
+export function notBundledMessage(slug: string): string {
+  return `"${slug}" isn't bundled; set ${ALLOW_DOWNLOADS_KEY}=1 to download it`
+}
+
 /** The piece slug of an ascii-magic.com piece page, or null for anything else. */
 export function slugFromUrl(url: string): string | null {
   const m = /^https:\/\/(?:www\.)?ascii-magic\.com\/ascii\/([a-z0-9][a-z0-9-]*)\/?(?:[?#].*)?$/.exec(url.trim())
